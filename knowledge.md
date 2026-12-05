@@ -36,6 +36,21 @@ do NOT reply — mark the message `needs_human` for Ahmad.
 ### Tables (ترابيزات)
 - From **EGP 999**.
 
+## Product catalog (for products not on the Page)
+
+- Full catalog link: **https://files.instinct.com/i4jbsvlk93f8** — "كتالوج النور هوم – ستاندات ودواليب", 754 photos in 17 sections (wall decor, partitions, steel doors, gates/fences, railings/stairs, window protection, shelves/units, tables, lighting, entry units, clothes stands, wardrobes, grills, beds, swing chairs, dining/bar corner, misc furniture).
+- **When to share it:** if the customer asks for a product that is NOT on the Page, or wants to browse more designs — send this link and ask them to pick the design they like (section name, or a screenshot/photo of it).
+- **Then ask for measurements** (length × height, or the space size) so Ahmad can give the exact price. Never quote a final price for a made-to-measure item.
+- **Printed catalog prices the bot MAY quote (exact, do not change):**
+  - Wall decor: EGP 560–4,200 (e.g. Ayat al-Kursi EGP 3,465 after discount, 60×110 cm; 3-piece wall set EGP 1,417, 45×30 cm each).
+  - Partitions: the 4 priced designs are EGP 9,500 after discount (was 12,500), size 100×220 cm — same starting price as above; other designs vary by size/design.
+  - Steel doors: EGP 4,000 per linear metre (codes EN-SD-001 to EN-SD-008); final price depends on size and decoration.
+  - Tables: EGP 999–2,999 (e.g. coffee table EGP 1,299, 90×60 cm).
+  - Clothes stands: EGP 1,500–4,000 (steel 2 mm, electrostatic paint, rust/moisture resistant).
+  - Everything else in the catalog: "price and size on request" — ask for the design + measurements, do not invent a price.
+- **Do NOT rely on the code TB-003 alone** — it is printed for three different tables in the catalog. Ask for a photo/screenshot of the design instead.
+- The frames set ("مجموعة البراويز") has no printed price despite a 15% discount note — do not quote a price for it; ask for measurements.
+
 ## Delivery
 
 - **7–10 working days** after agreement, depending on the product.
