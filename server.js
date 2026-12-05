@@ -160,9 +160,14 @@ app.post(
       return res.sendStatus(200);
     }
 
-    const inbox = loadInbox();
+    // Only the Elnour Home Page feeds this bot. The «سيستم» app also has
+  // the 24seven limousine Page subscribed; its messages must never be
+  // queued (or answered with Elnour knowledge) here.
+  const ELNOUR_PAGE_ID = '1279778485472651';
+  const inbox = loadInbox();
 
     for (const entry of body.entry || []) {
+    if (entry.id !== ELNOUR_PAGE_ID) continue;
       for (const event of entry.messaging || []) {
         // Skip echoes (messages the Page itself sent), delivery receipts
         // and read receipts — only real customer messages are queued.
@@ -218,6 +223,10 @@ app.post('/api/reply', requireApiKey, async (req, res) => {
     return res.status(500).json({ error: 'server misconfigured: PAGE_ACCESS_TOKEN not set' });
   }
 
+  // Only the Elnour Home Page feeds this bot. The «سيستم» app also has
+  // the 24seven limousine Page subscribed; its messages must never be
+  // queued (or answered with Elnour knowledge) here.
+  const ELNOUR_PAGE_ID = '1279778485472651';
   const inbox = loadInbox();
   const message = inbox.find((m) => m.id === message_id);
   if (!message) {
@@ -279,6 +288,10 @@ app.post('/api/mark-human', requireApiKey, (req, res) => {
   if (!message_id) {
     return res.status(400).json({ error: 'message_id is required' });
   }
+  // Only the Elnour Home Page feeds this bot. The «سيستم» app also has
+  // the 24seven limousine Page subscribed; its messages must never be
+  // queued (or answered with Elnour knowledge) here.
+  const ELNOUR_PAGE_ID = '1279778485472651';
   const inbox = loadInbox();
   const message = inbox.find((m) => m.id === message_id);
   if (!message) {
