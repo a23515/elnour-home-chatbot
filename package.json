@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.21.2"},"description":"Messenger webhook server for Elnour Home — queues Page messages for Muse to reply to.","engines":{"node":">=18"},"main":"server.js","name":"elnour-home-chatbot","scripts":{"start":"node server.js"},"version":"1.0.0"}
