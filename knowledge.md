@@ -11,6 +11,8 @@ do NOT reply — mark the message `needs_human` for Ahmad.
 - The factory was founded in 1980. Most products are steel and made to measure; some ready items (stands, tables, wall decor) have fixed sizes and prices.
 - Official numbers: sales / inquiries **01114323218**, customer service **01118182424**.
 - **Factory address (عنوان المصنع):** الإسكندرية — من الجديدة، خلف كومباوند مارسيليا، بجوار مركز الأوروبي لصيانة السيارات. مصنع النور للحديد المشغول. (Ahmad, 2026-12-06.) When a customer asks where the factory is ("المصنع فين؟"), give this address.
+- **Visit policy (Ahmad, 2026-12-06):** no showroom — factory only. Customers CAN come to the factory to see the products they want. When a customer asks "هل فيه معرض؟" or "أشوف المعروض على الطبيعة؟", say there is no showroom, but they can visit the factory (address above) to see the products.
+- **Design photos are REAL (Ahmad, 2026-12-06):** the catalog design photos are real photos of real products, taken in a photo shoot — NOT AI-generated. If a customer says "دي صور AI", say they are real photos from a photo shoot.
 
 ## The metal (say this when a customer asks what metal it is)
 
@@ -96,6 +98,14 @@ do NOT reply — mark the message `needs_human` for Ahmad.
 - If the product costs more than **EGP 8,000–10,000**, the customer pays **20% deposit** and the remaining **80% at installation**.
 - Ready phrasing: "الدفع عندنا انستا باي أو كاش، ولو المنتج سعره فوق 8000 جنيه بتدفع 20% ديبوزت والـ 80% الباقية عند التركيب."
 - When a customer wants to pay today so manufacturing can start, offer all the options above and ask which one suits them, so the payment closes the same day.
+
+## Conversation context (full thread)
+
+- The server stores the FULL conversation thread of every customer (last 50 messages: their messages, the bot's replies, and Ahmad's replies).
+- Before drafting a reply, ALWAYS read the customer's full thread — the `threads` map in `GET /api/pending` or `GET /api/thread/<psid>` — not just the pending messages.
+- A short reply ("القاهرة", "9500 للمتر المسطح", "ايوه", "تمام") almost always answers something the bot or Ahmad asked earlier in the thread, or confirms/objects to a price quoted earlier — check what was last asked, which product was discussed, what price was quoted, and what the customer already said, then answer from that context.
+- If the thread still does not settle what the customer means, mark `needs_human` — never guess.
+- Threads only exist from the deploy that introduced them; a thread's first read is seeded from recent stored history (inbox / Ahmad's replies / bot sends), so in-flight conversations keep their context. Older conversations have no stored history before that.
 
 ## Reply rules (Muse must follow these for every reply)
 

@@ -48,6 +48,18 @@
  * are never overwritten — they are flagged for Ahmad instead. No LLM
  * runs on this server; the learning worker is Muse, same as replies.
  *
+ * Full conversation context: every message of each customer's thread
+ * (their messages, the bot's replies, and Ahmad's replies) is stored
+ * under `elnour:thread:<psid>` (Redis) / data/threads/<psid>.json
+ * (file fallback), capped at the last 50 messages. The reply worker
+ * reads the whole thread before drafting (GET /api/thread/:psid, or
+ * the `threads` map in GET /api/pending), so a one-word reply like
+ * "القاهرة" is understood from what was asked earlier in the thread
+ * instead of being flagged needs_human for lack of context. Threads
+ * only accumulate from the deploy that introduced them; a thread's
+ * first read is seeded from the inbox / human-replies / outbox stores
+ * so recent history is not lost.
+ *
  * Run:  npm install && npm start   (Node 18+)
  * Env:  see .env.example — never commit real tokens.
  */
@@ -78,11 +90,14 @@ const UPSTASH_URL = process.env.UPSTASH_REDIS_REST_URL || '';
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
 const INBOX_KEY = 'elnour:inbox';
 const HUMAN_REPLIES_KEY = 'elnour:human-replies';
+const THREAD_KEY_PREFIX = 'elnour:thread:';
+const THREAD_MAX = 50; // keep only the last 50 messages per thread
 const useRedis = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
 
 const DATA_DIR = path.join(__dirname, 'data');
 const INBOX_FILE = path.join(DATA_DIR, 'inbox.json');
 const HUMAN_REPLIES_FILE = path.join(DATA_DIR, 'human-replies.json');
+const THREADS_DIR = path.join(DATA_DIR, 'threads');
 const OUTBOX_FILE = path.join(DATA_DIR, 'outbox.json');
 
 // ---------------------------------------------------------------------------
@@ -173,6 +188,101 @@ async function saveHumanReplies(replies) {
     }
   }
   saveJson(HUMAN_REPLIES_FILE, replies);
+}
+
+// ---------------------------------------------------------------------------
+// Per-customer thread store — the FULL conversation, not just pending
+// messages. One Redis key / one file per customer PSID, capped at the
+// last THREAD_MAX messages. Entry: { id, sender, text, timestamp },
+// sender is 'customer' (their messages) or 'page' (the bot's and
+// Ahmad's replies). The reply worker reads this before drafting, so a
+// short reply ("القاهرة", "9500 للمتر المسطح") is understood from
+// what was asked/quoted earlier in the thread.
+// ---------------------------------------------------------------------------
+function threadFile(psid) {
+  return path.join(THREADS_DIR, `${psid}.json`);
+}
+
+// First read for a customer: seed the thread from the stores that
+// already hold recent history (inbox = customer messages, human-replies
+// = Ahmad's replies, outbox = the bot's sends), sorted by timestamp.
+// Threads only started accumulating at the deploy that introduced
+// them; without this seed, in-flight conversations would have no
+// context at all. Best effort — the outbox is file-only and usually
+// empty after a deploy, and bot sends from before the thread existed
+// are only there if the outbox survived.
+async function seedThread(psid) {
+  const inbox = await loadInbox();
+  const humanReplies = await loadHumanReplies();
+  const outbox = loadJson(OUTBOX_FILE, []);
+  const seeded = [
+    ...inbox
+      .filter((m) => m.sender_id === psid)
+      .map((m) => ({ id: m.id, sender: 'customer', text: m.text, timestamp: m.timestamp })),
+    ...humanReplies
+      .filter((r) => r.customer_psid === psid)
+      .map((r) => ({ id: r.id, sender: 'page', text: r.text, timestamp: r.timestamp })),
+    ...outbox
+      .filter((e) => e.sender_id === psid)
+      .map((e) => ({
+        id: (e.result && e.result.message_id) || e.message_id || `outbox:${e.sent_at || 0}`,
+        sender: 'page',
+        text: e.via === 'send-image' ? `[image: ${e.filename || 'design.jpg'}]` : e.text,
+        timestamp: e.sent_at || 0,
+      })),
+  ]
+    .filter((e) => e.text)
+    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  return seeded.slice(-THREAD_MAX);
+}
+
+async function loadThread(psid) {
+  let thread = [];
+  if (useRedis) {
+    try {
+      const raw = await redisCommand('GET', THREAD_KEY_PREFIX + psid);
+      thread = raw ? JSON.parse(raw) : [];
+    } catch (err) {
+      console.error('Redis thread load failed, falling back to file:', err.message);
+      thread = loadJson(threadFile(psid), []);
+    }
+  } else {
+    thread = loadJson(threadFile(psid), []);
+  }
+  if (thread.length === 0) thread = await seedThread(psid);
+  return thread;
+}
+
+async function saveThread(psid, thread) {
+  if (useRedis) {
+    try {
+      await redisCommand('SET', THREAD_KEY_PREFIX + psid, JSON.stringify(thread));
+      return;
+    } catch (err) {
+      console.error('Redis thread save failed, falling back to file:', err.message);
+    }
+  }
+  fs.mkdirSync(THREADS_DIR, { recursive: true });
+  saveJson(threadFile(psid), thread);
+}
+
+// Append one message to a customer's thread, capped at the last 50.
+// Dedup by id: the same sent message can arrive twice — once as the
+// Graph API result of /api/reply (or /api/send) and once as its
+// message echo from Meta. The echo mid and the Graph message_id are
+// the same id, so the second copy is skipped; if they ever differ,
+// the worst case is one duplicated line in the thread, not a break.
+async function appendToThread(psid, entry) {
+  if (!psid || !entry || !entry.text) return;
+  const thread = await loadThread(psid);
+  if (entry.id && thread.some((e) => e.id === entry.id)) return;
+  thread.push({
+    id: entry.id || `local:${entry.timestamp || Date.now()}`,
+    sender: entry.sender, // 'customer' | 'page'
+    text: entry.text,
+    timestamp: entry.timestamp || Date.now(),
+  });
+  await saveThread(psid, thread.slice(-THREAD_MAX));
 }
 
 // ---------------------------------------------------------------------------
@@ -362,8 +472,20 @@ app.post(
         // replies (and the bot's own sends). They are NEVER queued as
         // pending customer messages; instead they go to the human-replies
         // store so the learning worker can learn from what Ahmad wrote.
+        // Every echo ALSO goes into the customer's thread, so the reply
+        // worker sees the full conversation — including what the bot
+        // already said — before drafting.
         if (event.message && event.message.is_echo) {
           await recordHumanReply(event, inbox);
+          const echoText =
+            event.message.text ||
+            (event.message.attachments ? '[attachment]' : '[no text]');
+          await appendToThread(event.recipient.id, {
+            id: event.message.mid,
+            sender: 'page',
+            text: echoText,
+            timestamp: event.timestamp,
+          });
           continue;
         }
         // Skip delivery receipts and read receipts — only real customer
@@ -386,6 +508,12 @@ app.post(
         if (!inbox.some((m) => m.id === message.id)) {
           inbox.push(message);
           console.log('Queued customer message:', message.id, 'from', message.sender_id);
+          await appendToThread(message.sender_id, {
+            id: message.id,
+            sender: 'customer',
+            text: message.text,
+            timestamp: message.timestamp,
+          });
         }
       }
     }
@@ -398,11 +526,33 @@ app.post(
 );
 
 // ---------------------------------------------------------------------------
-// GET /api/pending — Muse fetches unanswered customer messages
+// GET /api/pending — Muse fetches unanswered customer messages.
+// The response also includes `threads`: the FULL conversation thread
+// of each pending sender (keyed by sender PSID), so the reply worker
+// drafts from the whole thread instead of only the unanswered
+// messages. Adding a field is backward compatible — the `pending`
+// array is unchanged.
 // ---------------------------------------------------------------------------
 app.get('/api/pending', requireApiKey, async (req, res) => {
   const pending = (await loadInbox()).filter((m) => m.status === 'pending');
-  res.json({ pending });
+  const threads = {};
+  for (const m of pending) {
+    if (!threads[m.sender_id]) threads[m.sender_id] = await loadThread(m.sender_id);
+  }
+  res.json({ pending, threads });
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/thread/:psid — Muse fetches one customer's full thread
+// (last 50 messages, oldest first). Same X-Api-Key auth as /api/pending.
+// ---------------------------------------------------------------------------
+app.get('/api/thread/:psid', requireApiKey, async (req, res) => {
+  const psid = req.params.psid;
+  if (!psid) {
+    return res.status(400).json({ error: 'psid is required' });
+  }
+  const thread = await loadThread(psid);
+  res.json({ psid, thread });
 });
 
 // ---------------------------------------------------------------------------
@@ -476,6 +626,12 @@ app.post('/api/reply', requireApiKey, async (req, res) => {
     }
     await saveInbox(fresh);
     logOutbox({ message_id, sender_id: message.sender_id, text, sent_at: now, result });
+    await appendToThread(message.sender_id, {
+      id: result.message_id,
+      sender: 'page',
+      text,
+      timestamp: now,
+    });
     console.log(`Replied to ${message.sender_id} for message ${message_id} (marked ${marked} answered)`);
 
     return res.json({ ok: true, result });
@@ -541,6 +697,12 @@ app.post('/api/send', requireApiKey, async (req, res) => {
 
     const now = Date.now();
     logOutbox({ via: 'send', sender_id: psid, text, sent_at: now, result });
+    await appendToThread(psid, {
+      id: result.message_id,
+      sender: 'page',
+      text,
+      timestamp: now,
+    });
     console.log(`Sent proactive message to ${psid}`);
 
     return res.json({ ok: true, result });
@@ -617,6 +779,12 @@ app.post('/api/send-image', requireApiKey, (req, res) => {
         size: file.size,
         sent_at: now,
         result,
+      });
+      await appendToThread(psid, {
+        id: result.message_id,
+        sender: 'page',
+        text: `[image: ${file.originalname || 'design.jpg'}]`,
+        timestamp: now,
       });
       console.log(`Sent image (${file.originalname || 'design.jpg'}, ${file.size} bytes) to ${psid}`);
 
