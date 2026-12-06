@@ -18,6 +18,10 @@
  *      POST /api/send also lets Muse send a NEW message to a customer
  *      (a follow-up Ahmad approved) straight to their PSID — no pending
  *      message needed — within Meta's 24-hour messaging window.
+ *      POST /api/send-image does the same for a PHOTO: Muse fetches the
+ *      design images from the catalog with fetch-catalog-images.js and
+ *      sends them as image attachments — the catalog link itself is
+ *      never sent to a customer.
  *
  * Storage: the inbox lives in Upstash Redis (free tier) when
  * UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN are set — Render's
@@ -39,6 +43,7 @@ const express = require('express');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const multer = require('multer');
 
 const app = express();
 app.use(express.json());
@@ -161,6 +166,20 @@ function verifySignature(req, res, buf) {
     throw new Error('invalid signature');
   }
 }
+
+// ---------------------------------------------------------------------------
+// Image uploads for POST /api/send-image: in-memory only (nothing is
+// written to disk — the bytes go straight to the Graph API). 10 MB cap,
+// images only. The catalog photos are a few hundred KB at most.
+// ---------------------------------------------------------------------------
+const uploadImage = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype && file.mimetype.startsWith('image/')) return cb(null, true);
+    cb(new Error('only image files are accepted'));
+  },
+}).single('image');
 
 // ---------------------------------------------------------------------------
 // GET / — health check
@@ -414,6 +433,84 @@ app.post('/api/send', requireApiKey, async (req, res) => {
     console.error('Failed to send via Graph API:', err.message);
     return res.status(502).json({ error: 'failed to reach graph api', detail: err.message });
   }
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/send-image — Muse sends a PHOTO to a customer
+// Multipart form: field "image" (the file) + text field "psid".
+// Same X-Api-Key auth as /api/send. The image is forwarded to the Graph
+// API as a message attachment (image) to that PSID, and the send is
+// logged to the outbox like /api/send.
+// Meta only allows this within 24 hours of the customer's last message
+// (standard messaging window); outside it the Graph API refuses — the
+// caller must flag needs_human instead. The Graph error is returned
+// as-is; this endpoint NEVER retries.
+// SAFETY: only call this for designs the customer asked for (or after
+// they gave the size for a product Ahmad priced) — never on the bot's
+// own initiative, and never with the catalog link (send images, not links).
+// ---------------------------------------------------------------------------
+app.post('/api/send-image', requireApiKey, (req, res) => {
+  uploadImage(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      return res.status(400).json({ error: 'invalid image upload', detail: uploadErr.message });
+    }
+    const psid = req.body && req.body.psid;
+    const file = req.file;
+
+    if (!psid) {
+      return res.status(400).json({ error: 'psid is required' });
+    }
+    if (!file) {
+      return res.status(400).json({ error: 'image file is required (multipart field "image")' });
+    }
+    if (!PAGE_ACCESS_TOKEN) {
+      return res.status(500).json({ error: 'server misconfigured: PAGE_ACCESS_TOKEN not set' });
+    }
+
+    try {
+      // 15s timeout (images take longer than text) so a hanging Graph
+      // API call never blocks the endpoint.
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
+      let graphRes;
+      try {
+        const form = new FormData();
+        form.append('recipient', JSON.stringify({ id: psid }));
+        form.append('message', JSON.stringify({ attachment: { type: 'image', payload: {} } }));
+        form.append('filedata', new Blob([file.buffer], { type: file.mimetype }), file.originalname || 'design.jpg');
+        graphRes = await fetch(
+          `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(
+            PAGE_ACCESS_TOKEN
+          )}`,
+          { method: 'POST', body: form, signal: controller.signal }
+        );
+      } finally {
+        clearTimeout(timeout);
+      }
+      const result = await graphRes.json();
+
+      if (!graphRes.ok) {
+        console.error('Graph API error on /api/send-image:', JSON.stringify(result));
+        return res.status(502).json({ error: 'graph api failed', detail: result });
+      }
+
+      const now = Date.now();
+      logOutbox({
+        via: 'send-image',
+        sender_id: psid,
+        filename: file.originalname || 'design.jpg',
+        size: file.size,
+        sent_at: now,
+        result,
+      });
+      console.log(`Sent image (${file.originalname || 'design.jpg'}, ${file.size} bytes) to ${psid}`);
+
+      return res.json({ ok: true, result });
+    } catch (err) {
+      console.error('Failed to send image via Graph API:', err.message);
+      return res.status(502).json({ error: 'failed to reach graph api', detail: err.message });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

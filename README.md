@@ -79,6 +79,34 @@ create the 5-minute check job that reads the queue, writes replies
 from `knowledge.md`, and sends them. Do **not** paste the
 `PAGE_ACCESS_TOKEN` in chat — it lives only in Railway env vars.
 
+## Sending design photos to customers
+
+When a customer asks for designs (or gives the size for a product),
+the bot fetches the design images from the catalog and sends them as
+photos — it never sends the catalog link (the link is internal only;
+its image URLs are signed leases that die in about a minute).
+
+```sh
+# 1. Fetch fresh images for a section (Node only, no browser needed)
+node fetch-catalog-images.js --section partition --count 6
+#    --out defaults to catalog-images/<section>/; prints saved paths
+#    + a designs.json manifest (title/detail/size/price per image).
+#    Sections: partition, gates, stand, tables, wall-decor, doors,
+#    railings, window, shelves, lighting, entry, wardrobe, grills,
+#    beds, swing, dining, misc.
+
+# 2. Send an image to the customer (same X-Api-Key auth as /api/send)
+curl -X POST -H "X-Api-Key: <MUSE_API_KEY>" \
+  -F "psid=<customer psid>" \
+  -F "image=@catalog-images/partition/GWV7EMCI.jpg" \
+  https://<your-domain>/api/send-image
+```
+
+`POST /api/send-image` forwards the image to the Graph API as a
+message attachment and logs the send to the outbox like `/api/send`.
+It respects Meta's 24-hour messaging window the same way: outside it
+the Graph API refuses and the endpoint returns the error (no retry).
+
 ## Notes
 
 - **24-hour rule:** Meta only allows the bot to reply within 24 hours

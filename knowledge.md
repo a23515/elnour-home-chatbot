@@ -49,7 +49,9 @@ do NOT reply — mark the message `needs_human` for Ahmad.
 - For any other stainless size/design: different material, higher prices — ask for the design/measurements so Ahmad quotes the price.
 
 ### Awnings (تند)
-- **Yes, Elnour makes awnings** — everything made of steel and stainless. Price depends on design and measurements — ask for a design photo or the size so Ahmad can quote it. Never invent an awning price.
+- **Yes, Elnour makes awnings** — everything made of steel and stainless.
+- **EGP 4,200 per linear metre** (verified by Ahmad, 2026-12-05). Example: a 3 m awning = EGP 12,600; a 3.20 m awning = EGP 13,440. The rate is per metre of length — if a customer gives length × width for an awning, confirm with Ahmad before quoting.
+- For other awning designs, ask for a design photo or the measurements so Ahmad can quote it. Never invent an awning price.
 
 ### Steel doors (أبواب ستيل)
 - Verified quotes from Ahmad (exact sizes only): **1.5 m wide × 2.5 m high = EGP 16,800**; **1 m wide × 2.60 m high = EGP 11,700**. For other sizes, ask for the design photo and measurements so Ahmad quotes the price.
@@ -66,6 +68,8 @@ do NOT reply — mark the message `needs_human` for Ahmad.
 
 - Full catalog link (internal only — **never send this link to a customer**): **https://files.instinct.com/i4jbsvlk93f8** — "كتالوج النور هوم – ستاندات ودواليب", 754 photos in 17 sections (wall decor, partitions, steel doors, gates/fences, railings/stairs, window protection, shelves/units, tables, lighting, entry units, clothes stands, wardrobes, grills, beds, swing chairs, dining/bar corner, misc furniture).
 - **When a customer asks for products or designs:** do NOT send the catalog link. **Send the actual design images from the catalog** for the product they asked about. If they have not said which product, ask which one first (partition, stand, gate, table...), then send that product's designs. Never claim the link didn't open for them — they never opened it because they never had it.
+- **HOW to send designs (the bot does this itself — never flag needs_human "send designs"):** run the fetcher `node fetch-catalog-images.js --section <section> --count <n>` (sections: `partition`, `gates`, `stand`, `tables`, `wall-decor`, `doors`, `railings`, `window`, `shelves`, `lighting`, `entry`, `wardrobe`, `grills`, `beds`, `swing`, `dining`, `misc`) — it downloads fresh design images and prints the saved file paths plus a `designs.json` manifest (title/detail/size/price per image). Then send each image with `POST /api/send-image` (multipart: field `image` = the file, text field `psid`, same X-Api-Key auth as `/api/send`). The catalog's image URLs are signed leases that die in about a minute, so ALWAYS fetch fresh in the same run and send the images immediately — never save a link and reuse it later.
+- **Flow for designs:** do NOT flag a customer for designs before they have seen the reply or asked for photos. The right order is: the customer reports the size → the bot prices it from the rules above → **the bot itself fetches and sends the design photos** with the fetcher + `/api/send-image`. If the customer asks for designs directly, fetch + send them first, then ask ONE question (which design they liked, or the measurements).
 - **Then ask for measurements for made-to-measure items** (length × height, or the space size) so Ahmad can give the exact price. Never quote a final price for a made-to-measure item. For ready items with a printed price and size (tables, stands, wall decor), do NOT ask for measurements — confirm the design they picked and ask for the delivery address + phone to confirm the order.
 - **Printed catalog prices the bot MAY quote (exact, do not change):**
   - Wall decor: EGP 560–4,200 (e.g. Ayat al-Kursi EGP 3,465 after discount, 60×110 cm; 3-piece wall set EGP 1,417, 45×30 cm each).
