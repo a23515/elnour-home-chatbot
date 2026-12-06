@@ -107,6 +107,53 @@ message attachment and logs the send to the outbox like `/api/send`.
 It respects Meta's 24-hour messaging window the same way: outside it
 the Graph API refuses and the endpoint returns the error (no retry).
 
+## Learning from Ahmad's replies / البوت بيتعلم من ردود أحمد
+
+The bot learns from the replies Ahmad writes himself, with no one
+intervening:
+
+1. When Ahmad replies to a customer in Messenger, Meta POSTs a
+   **message echo** to `/webhook`. The server stores each echo in
+   `elnour:human-replies` (Redis) / `data/human-replies.json` (file
+   fallback) with status `unlearned`, together with the customer's
+   most recent messages (max 5) as context — so the learner knows what
+   Ahmad was answering. Echoes are never queued as pending customer
+   messages. The bot's own sends are also echoes; the server skips
+   them by matching against the outbox log (same recipient + same text
+   within 2 minutes), so the bot never "learns" from its own replies.
+   For echoes to arrive at all, the Meta app's webhook must be
+   subscribed to the **`message_echoes`** event (in addition to
+   `messages`).
+2. The watcher (`elnour-bot-pending` hook, every 30s) polls
+   `GET /api/has-unlearned` alongside `/api/has-pending` and wakes
+   Muse when unlearned replies exist (distinct wake reason, only when
+   nothing is pending).
+3. Muse fetches `GET /api/human-replies`, reads `knowledge.md`, and
+   extracts ONLY facts Ahmad explicitly stated (a price, an address,
+   availability yes/no, a delivery/payment detail, a reply rule).
+   It NEVER infers or guesses. New facts are appended to the
+   `## Learned from Ahmad's replies` section of `knowledge.md`, each
+   with its source (customer question + Ahmad's reply + date).
+4. If a learned fact CONFLICTS with existing knowledge, it is NOT
+   applied — the old fact stays and the conflict is flagged for Ahmad
+   in the worker's summary.
+5. Muse then calls `POST /api/mark-learned` with the echo ids, so
+   they are not processed again. No message is ever sent to a customer
+   during a learning run.
+
+```sh
+# Unlearned replies (needs the API key)
+curl -H "X-Api-Key: <MUSE_API_KEY>" https://<your-domain>/api/human-replies
+
+# Public learning-queue check (no auth, count only — never message text)
+curl https://<your-domain>/api/has-unlearned
+
+# Mark replies learned after updating knowledge.md (needs the API key)
+curl -X POST -H "X-Api-Key: <MUSE_API_KEY>" -H "Content-Type: application/json" \
+  -d '{"ids": ["<echo mid>"], "learnings": "factory address recorded"}' \
+  https://<your-domain>/api/mark-learned
+```
+
 ## Notes
 
 - **24-hour rule:** Meta only allows the bot to reply within 24 hours

@@ -10,6 +10,7 @@ do NOT reply — mark the message `needs_human` for Ahmad.
 - Elnour Home (النور هوم) — Egyptian luxury steel furniture / decor brand, Alexandria.
 - The factory was founded in 1980. Most products are steel and made to measure; some ready items (stands, tables, wall decor) have fixed sizes and prices.
 - Official numbers: sales / inquiries **01114323218**, customer service **01118182424**.
+- **Factory address (عنوان المصنع):** الإسكندرية — من الجديدة، خلف كومباوند مارسيليا، بجوار مركز الأوروبي لصيانة السيارات. مصنع النور للحديد المشغول. (Ahmad, 2026-12-06.) When a customer asks where the factory is ("المصنع فين؟"), give this address.
 
 ## The metal (say this when a customer asks what metal it is)
 
@@ -122,3 +123,9 @@ do NOT reply — mark the message `needs_human` for Ahmad.
 
 - The bot may only reply **within 24 hours of the customer's last message**.
 - If a pending message is older than 24 hours, do NOT reply via the API — mark it `needs_human` so Ahmad can follow up himself.
+
+## Learned from Ahmad's replies
+
+Facts the bot learned from replies Ahmad wrote himself (auto-learning loop — the server captures the Page's own sent messages as echoes and the learning worker appends what he explicitly stated). Each fact was stated explicitly by Ahmad; a fact that conflicted with existing knowledge was NOT applied and was flagged to him instead.
+
+(No learned facts yet.)

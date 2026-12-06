@@ -27,13 +27,26 @@
  * UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN are set — Render's
  * filesystem is ephemeral and every deploy used to wipe data/inbox.json
  * together with pending customer messages. Without those vars it falls
- * back to the local file (same behaviour as before).
+ * back to the local file (same behaviour as before). Ahmad's replies
+ * (for learning) live under the same pattern in `elnour:human-replies`
+ * / data/human-replies.json.
  *
  * One combined reply per customer: POST /api/reply marks ALL pending
  * messages from the same sender as answered, and POST /api/mark-human
  * marks them all needs_human — so a customer who sends several
  * messages in a row gets one human-sounding reply, not one reply
  * per message.
+ *
+ * Learning from Ahmad: Meta also POSTs message echoes — the messages
+ * the Page itself sent, i.e. Ahmad's own replies to customers. The
+ * webhook used to drop them; now it stores each echo (status
+ * "unlearned", with the customer's recent messages as context) in
+ * `elnour:human-replies`. A watcher wakes Muse when unlearned replies
+ * exist; Muse extracts ONLY facts Ahmad explicitly stated, appends
+ * them to knowledge.md under "Learned from Ahmad's replies", and calls
+ * POST /api/mark-learned. Facts that conflict with existing knowledge
+ * are never overwritten — they are flagged for Ahmad instead. No LLM
+ * runs on this server; the learning worker is Muse, same as replies.
  *
  * Run:  npm install && npm start   (Node 18+)
  * Env:  see .env.example — never commit real tokens.
@@ -64,10 +77,12 @@ const ELNOUR_PAGE_ID = '1279778485472651';
 const UPSTASH_URL = process.env.UPSTASH_REDIS_REST_URL || '';
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
 const INBOX_KEY = 'elnour:inbox';
+const HUMAN_REPLIES_KEY = 'elnour:human-replies';
 const useRedis = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
 
 const DATA_DIR = path.join(__dirname, 'data');
 const INBOX_FILE = path.join(DATA_DIR, 'inbox.json');
+const HUMAN_REPLIES_FILE = path.join(DATA_DIR, 'human-replies.json');
 const OUTBOX_FILE = path.join(DATA_DIR, 'outbox.json');
 
 // ---------------------------------------------------------------------------
@@ -130,6 +145,88 @@ async function saveInbox(messages) {
     }
   }
   saveJson(INBOX_FILE, messages);
+}
+
+// ---------------------------------------------------------------------------
+// Human-replies store — same Redis/file pattern as the inbox, under its
+// own key/file so learning never interferes with pending messages.
+// ---------------------------------------------------------------------------
+async function loadHumanReplies() {
+  if (useRedis) {
+    try {
+      const raw = await redisCommand('GET', HUMAN_REPLIES_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch (err) {
+      console.error('Redis load failed, falling back to file:', err.message);
+    }
+  }
+  return loadJson(HUMAN_REPLIES_FILE, []);
+}
+
+async function saveHumanReplies(replies) {
+  if (useRedis) {
+    try {
+      await redisCommand('SET', HUMAN_REPLIES_KEY, JSON.stringify(replies));
+      return;
+    } catch (err) {
+      console.error('Redis save failed, falling back to file:', err.message);
+    }
+  }
+  saveJson(HUMAN_REPLIES_FILE, replies);
+}
+
+// ---------------------------------------------------------------------------
+// Human replies (learning) — messages the Page itself sent, i.e. Ahmad's
+// replies to customers. Meta delivers them as message echoes; the webhook
+// used to drop them. They are stored separately (never queued as pending)
+// so the learning worker can extract new facts from what Ahmad wrote.
+// The bot's own sends are also echoes; they are skipped here by matching
+// them against the outbox log (same recipient + same text within 2 min),
+// so the bot never "learns" from its own replies.
+// ---------------------------------------------------------------------------
+async function recordHumanReply(event, inbox) {
+  const echo = event.message;
+  if (!echo || !echo.mid || !event.recipient) return;
+  // Only echoes the Page itself sent (sender is the Page).
+  if (!event.sender || event.sender.id !== ELNOUR_PAGE_ID) return;
+  const customerPsid = event.recipient.id;
+  const text = echo.text || (echo.attachments ? '[attachment]' : '[no text]');
+
+  // Skip the bot's own sends: same recipient + same text, logged in the
+  // outbox within the last 2 minutes.
+  const outbox = loadJson(OUTBOX_FILE, []);
+  const echoTime = event.timestamp || Date.now();
+  const isBotEcho = outbox.some(
+    (e) =>
+      e.sender_id === customerPsid &&
+      e.text === text &&
+      Math.abs((e.sent_at || 0) - echoTime) <= 120000
+  );
+  if (isBotEcho) {
+    console.log('Skipping bot echo:', echo.mid);
+    return;
+  }
+
+  const replies = await loadHumanReplies();
+  if (replies.some((r) => r.id === echo.mid)) return; // Meta retry
+
+  // Context: the customer's most recent messages this reply answers
+  // (max 5), so the learner knows what Ahmad was replying to.
+  const context = inbox
+    .filter((m) => m.sender_id === customerPsid)
+    .slice(-5)
+    .map((m) => ({ text: m.text, timestamp: m.timestamp }));
+
+  replies.push({
+    id: echo.mid,
+    customer_psid: customerPsid,
+    text,
+    timestamp: echoTime,
+    status: 'unlearned',
+    context,
+  });
+  await saveHumanReplies(replies);
+  console.log('Recorded human reply:', echo.mid, 'to', customerPsid);
 }
 
 function logOutbox(entry) {
@@ -201,6 +298,17 @@ app.get('/api/has-pending', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// GET /api/has-unlearned — public, no auth, no message content.
+// The watcher polls this alongside /api/has-pending and wakes Muse when
+// Ahmad has written replies the bot has not learned from yet.
+// Returns only a count — never message text or sender ids.
+// ---------------------------------------------------------------------------
+app.get('/api/has-unlearned', async (req, res) => {
+  const unlearned = (await loadHumanReplies()).filter((r) => r.status === 'unlearned');
+  res.json({ unlearned: unlearned.length > 0, count: unlearned.length });
+});
+
+// ---------------------------------------------------------------------------
 // GET /webhook — Meta verification handshake
 // ---------------------------------------------------------------------------
 app.get('/webhook', (req, res) => {
@@ -250,9 +358,16 @@ app.post(
       // Only the Elnour Home Page feeds this bot.
       if (entry.id !== ELNOUR_PAGE_ID) continue;
       for (const event of entry.messaging || []) {
-        // Skip echoes (messages the Page itself sent), delivery receipts
-        // and read receipts — only real customer messages are queued.
-        if (event.message && event.message.is_echo) continue;
+        // Message echoes are the Page's own sent messages — i.e. Ahmad's
+        // replies (and the bot's own sends). They are NEVER queued as
+        // pending customer messages; instead they go to the human-replies
+        // store so the learning worker can learn from what Ahmad wrote.
+        if (event.message && event.message.is_echo) {
+          await recordHumanReply(event, inbox);
+          continue;
+        }
+        // Skip delivery receipts and read receipts — only real customer
+        // messages are queued.
         if (!event.message || !event.sender) continue;
 
         const text =
@@ -540,6 +655,45 @@ app.post('/api/mark-human', requireApiKey, async (req, res) => {
   await saveInbox(inbox);
   console.log(`Marked needs_human: ${message_id} (${marked} from same sender)`, reason || '');
   return res.json({ ok: true, message });
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/human-replies — Muse fetches Ahmad's replies not learned yet.
+// Each entry carries the customer's recent messages as `context`, so the
+// learner knows what Ahmad was answering. Same X-Api-Key auth as /api/pending.
+// ---------------------------------------------------------------------------
+app.get('/api/human-replies', requireApiKey, async (req, res) => {
+  const humanReplies = (await loadHumanReplies()).filter((r) => r.status === 'unlearned');
+  res.json({ human_replies: humanReplies });
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/mark-learned — Muse marks replies as learned after updating
+// knowledge.md. Body: { ids: ["<echo mid>", ...], learnings: "<summary>" }
+// The summary is stored on each marked entry so the learning is traceable.
+// Entries whose facts CONFLICT with existing knowledge are NOT marked
+// here — the worker leaves them unlearned and flags the conflict for
+// Ahmad instead of overwriting what is already verified.
+// ---------------------------------------------------------------------------
+app.post('/api/mark-learned', requireApiKey, async (req, res) => {
+  const { ids, learnings } = req.body || {};
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return res.status(400).json({ error: 'ids must be a non-empty array' });
+  }
+  const replies = await loadHumanReplies();
+  const now = Date.now();
+  let marked = 0;
+  for (const r of replies) {
+    if (ids.includes(r.id) && r.status === 'unlearned') {
+      r.status = 'learned';
+      r.learnings = typeof learnings === 'string' ? learnings : '';
+      r.learned_at = now;
+      marked++;
+    }
+  }
+  await saveHumanReplies(replies);
+  console.log(`Marked learned: ${marked} human replies`);
+  return res.json({ ok: true, marked });
 });
 
 app.listen(PORT, () => {
