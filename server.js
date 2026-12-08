@@ -37,6 +37,12 @@
  * messages in a row gets one human-sounding reply, not one reply
  * per message.
  *
+ * Flagged threads stay readable: GET /api/needs-human lists every
+ * customer whose messages were marked needs_human (with PSID), so
+ * Muse can read the full thread (GET /api/thread/:psid) and send an
+ * approved reply (POST /api/send) instead of the thread going
+ * invisible the moment it is flagged.
+ *
  * Learning from Ahmad: Meta also POSTs message echoes — the messages
  * the Page itself sent, i.e. Ahmad's own replies to customers. The
  * webhook used to drop them; now it stores each echo (status
@@ -540,6 +546,47 @@ app.get('/api/pending', requireApiKey, async (req, res) => {
     if (!threads[m.sender_id]) threads[m.sender_id] = await loadThread(m.sender_id);
   }
   res.json({ pending, threads });
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/needs-human — Muse lists customers flagged needs_human.
+// /api/pending only returns status=pending, so once a thread was
+// flagged needs_human its PSID was unobtainable and the customer could
+// not be read or replied to through the bot at all. This endpoint
+// groups the flagged inbox messages by sender and returns one entry
+// per customer: psid, name (null — Meta message events carry no
+// customer name and the bot stores none), the flagged messages, the
+// last message text + timestamp, and the reason it was flagged.
+// Same X-Api-Key auth as /api/pending. The full thread is then fetched
+// with GET /api/thread/:psid — which already returns needs_human
+// threads once the PSID is known (loadThread does not filter by
+// status) — and an approved reply goes via POST /api/send to the PSID.
+// ---------------------------------------------------------------------------
+app.get('/api/needs-human', requireApiKey, async (req, res) => {
+  const flagged = (await loadInbox()).filter((m) => m.status === 'needs_human');
+  const bySender = new Map();
+  for (const m of flagged) {
+    if (!bySender.has(m.sender_id)) bySender.set(m.sender_id, []);
+    bySender.get(m.sender_id).push(m);
+  }
+  const threads = [];
+  for (const [psid, messages] of bySender) {
+    const sorted = [...messages].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    const last = sorted[sorted.length - 1];
+    threads.push({
+      psid,
+      name: null, // Meta message events carry no customer name
+      message_count: sorted.length,
+      first_flagged_at: sorted[0].timestamp,
+      last_message_at: last.timestamp,
+      last_message: last.text,
+      human_reason: last.human_reason || sorted[0].human_reason || '',
+      messages: sorted.map((m) => ({ id: m.id, text: m.text, timestamp: m.timestamp })),
+    });
+  }
+  // Most recently active first.
+  threads.sort((a, b) => (b.last_message_at || 0) - (a.last_message_at || 0));
+  res.json({ needs_human: threads });
 });
 
 // ---------------------------------------------------------------------------

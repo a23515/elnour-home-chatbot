@@ -67,6 +67,10 @@ curl -X POST -H "X-Api-Key: <MUSE_API_KEY>" -H "Content-Type: application/json" 
 curl -X POST -H "X-Api-Key: <MUSE_API_KEY>" -H "Content-Type: application/json" \
   -d '{"message_id": "<mid>", "reason": "customer wants to negotiate"}' \
   https://<your-railway-domain>/api/mark-human
+
+# List customers flagged needs_human (their PSIDs — /api/pending only
+# shows status=pending, so flagged threads are listed here instead)
+curl -H "X-Api-Key: <MUSE_API_KEY>" https://<your-railway-domain>/api/needs-human
 ```
 
 - Send a test message to the Page from another account and watch it
@@ -188,6 +192,15 @@ for lack of context.
 # One customer's full thread (needs the API key)
 curl -H "X-Api-Key: <MUSE_API_KEY>" https://<your-domain>/api/thread/<psid>
 ```
+
+Flagged threads stay readable: `GET /api/needs-human` lists every
+customer whose messages were marked `needs_human` — one entry per
+customer with `psid`, the flagged `messages`, `last_message` and
+`last_message_at`, and the `human_reason`. (`name` is always null:
+Meta message events carry no customer name and the bot stores none.)
+Read the full thread with `GET /api/thread/<psid>` — it already
+returns `needs_human` threads once the PSID is known — and send an
+approved reply with `POST /api/send` to that PSID.
 
 ## Notes
 
