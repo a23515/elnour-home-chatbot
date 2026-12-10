@@ -75,6 +75,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
+require('dotenv').config(); // loads .env on Contabo/PM2 (Render sets real env vars, which dotenv never overrides)
 
 const app = express();
 app.use(express.json());
