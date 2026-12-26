@@ -90,6 +90,9 @@ const APP_SECRET = process.env.APP_SECRET || '';
 // 24seven limousine Page subscribed; its messages must never be queued
 // (or answered with Elnour knowledge) here.
 const ELNOUR_PAGE_ID = '1279778485472651';
+const SEVENSEVEN_PAGE_ID = '101903822442322';
+const ATTRIBUTION_KEY = '24seven:attribution-events';
+const SYSTEM_USER_TOKEN = process.env.META_SYSTEM_USER_TOKEN_24SEVEN || '';
 
 // Upstash Redis REST credentials (free tier). When both are set, the inbox
 // is stored in Redis and survives redeploys.
@@ -106,6 +109,7 @@ const INBOX_FILE = path.join(DATA_DIR, 'inbox.json');
 const HUMAN_REPLIES_FILE = path.join(DATA_DIR, 'human-replies.json');
 const THREADS_DIR = path.join(DATA_DIR, 'threads');
 const OUTBOX_FILE = path.join(DATA_DIR, 'outbox.json');
+const ATTRIBUTION_FILE = path.join(DATA_DIR, 'attribution-events.json');
 
 // ---------------------------------------------------------------------------
 // Inbox storage — Redis (persistent) when configured, local file otherwise.
@@ -425,6 +429,67 @@ app.get('/api/has-unlearned', async (req, res) => {
   res.json({ unlearned: unlearned.length > 0, count: unlearned.length });
 });
 
+
+// 24Seven ad attribution (Ahmad 2026-12-26): record Messenger/Instagram
+// referral events (PSID/IGSID + ad_id) and phone numbers the same sender
+// writes in-thread, so the Contabo matcher can fill sheet AK by phone.
+// Recording only: never queue, never reply, never touch Elnour flow.
+async function loadAttributionEvents() {
+  if (useRedis) {
+    try { const raw = await redisCommand('GET', ATTRIBUTION_KEY); return raw ? JSON.parse(raw) : []; }
+    catch (e) { console.error('attribution load failed', e.message); }
+  }
+  return loadJson(ATTRIBUTION_FILE, []);
+}
+async function saveAttributionEvents(evts) {
+  const trimmed = evts.slice(-5000);
+  if (useRedis) {
+    try { await redisCommand('SET', ATTRIBUTION_KEY, JSON.stringify(trimmed)); return; }
+    catch (e) { console.error('attribution save failed', e.message); }
+  }
+  saveJson(ATTRIBUTION_FILE, trimmed);
+}
+function extractEgPhone(text) {
+  const m = String(text || '').replace(/[\s\-()]/g, '').match(/(?:\+?20|0020)?(1[0125]\d{8})\b/);
+  return m ? '0' + m[1] : '';
+}
+async function resolveAdTitle(adId) {
+  if (!SYSTEM_USER_TOKEN || !adId) return '';
+  try {
+    const r = await fetch(`https://graph.facebook.com/v21.0/${adId}?fields=name&access_token=${encodeURIComponent(SYSTEM_USER_TOKEN)}`);
+    const d = await r.json();
+    return d && d.name ? String(d.name) : '';
+  } catch { return ''; }
+}
+async function recordAttributionEvent(entry, event, platform) {
+  const senderId = event.sender && event.sender.id;
+  if (!senderId) return;
+  const ref = event.referral || (event.message && event.message.referral) || null;
+  const adId = ref && (ref.ad_id || ref.ads_context_data && ref.ads_context_data.ad_id);
+  const text = event.message && !event.message.is_echo ? (event.message.text || '') : '';
+  const phone = extractEgPhone(text);
+  if (!adId && !phone) return;
+  const evts = await loadAttributionEvents();
+  const rec = { psid: String(senderId), platform, ts: event.timestamp || Date.now(),
+    ad_id: adId ? String(adId) : '', phone, source: ref ? (ref.source || '') : '' };
+  if (rec.ad_id && evts.some(e => e.psid === rec.psid && e.ad_id === rec.ad_id && Math.abs(e.ts - rec.ts) < 60000)) return;
+  if (rec.ad_id) rec.ad_title = await resolveAdTitle(rec.ad_id);
+  evts.push(rec);
+  await saveAttributionEvents(evts);
+  console.log('Attribution recorded', platform, rec.ad_id || 'phone-link');
+}
+app.get('/api/attribution', requireApiKey, async (req, res) => {
+  const evts = await loadAttributionEvents();
+  const byPsid = {};
+  for (const e of evts) {
+    byPsid[e.psid] = byPsid[e.psid] || { psid: e.psid, platform: e.platform, phone: '', ad_id: '', ad_title: '', ts: 0 };
+    const r = byPsid[e.psid];
+    if (e.phone) r.phone = e.phone;
+    if (e.ad_id && e.ts >= r.ts) { r.ad_id = e.ad_id; r.ad_title = e.ad_title || ''; r.ts = e.ts; }
+  }
+  res.json({ records: Object.values(byPsid).filter(r => r.phone && r.ad_id), events: evts.length });
+});
+
 // ---------------------------------------------------------------------------
 // GET /webhook — Meta verification handshake
 // ---------------------------------------------------------------------------
@@ -465,13 +530,20 @@ app.post(
     const body = req.body;
 
     // Only handle Page events; anything else is acknowledged and ignored.
-    if (body.object !== 'page') {
+    if (body.object !== 'page' && body.object !== 'instagram') {
       return res.sendStatus(200);
     }
 
     const inbox = await loadInbox();
 
     for (const entry of body.entry || []) {
+      if (body.object === 'instagram' || entry.id === SEVENSEVEN_PAGE_ID) {
+        for (const event of entry.messaging || []) {
+          try { await recordAttributionEvent(entry, event, body.object === 'instagram' ? 'instagram' : 'messenger'); }
+          catch (e) { console.error('attribution error', e.message); }
+        }
+        continue;
+      }
       // Only the Elnour Home Page feeds this bot.
       if (entry.id !== ELNOUR_PAGE_ID) continue;
       for (const event of entry.messaging || []) {
