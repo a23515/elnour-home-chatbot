@@ -487,7 +487,8 @@ app.get('/api/attribution', requireApiKey, async (req, res) => {
     if (e.phone) r.phone = e.phone;
     if (e.ad_id && e.ts >= r.ts) { r.ad_id = e.ad_id; r.ad_title = e.ad_title || ''; r.ts = e.ts; }
   }
-  res.json({ records: Object.values(byPsid).filter(r => r.phone && r.ad_id), events: evts.length });
+  // Ahmad 2026-12-28: return EVERY referral event (ad_id + PSID), not only phone-linked.
+  res.json({ records: Object.values(byPsid), events: evts.length, all_events: evts });
 });
 
 // ---------------------------------------------------------------------------
