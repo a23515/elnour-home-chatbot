@@ -434,20 +434,36 @@ app.get('/api/has-unlearned', async (req, res) => {
 // referral events (PSID/IGSID + ad_id) and phone numbers the same sender
 // writes in-thread, so the Contabo matcher can fill sheet AK by phone.
 // Recording only: never queue, never reply, never touch Elnour flow.
+const ATTRIBUTION_LIST_KEY = '24seven:attribution-events-list';
 async function loadAttributionEvents() {
+  let legacy = [];
   if (useRedis) {
-    try { const raw = await redisCommand('GET', ATTRIBUTION_KEY); return raw ? JSON.parse(raw) : []; }
+    try { const raw = await redisCommand('GET', ATTRIBUTION_KEY); legacy = raw ? JSON.parse(raw) : []; }
     catch (e) { console.error('attribution load failed', e.message); }
+    try {
+      const rows = await redisCommand('LRANGE', ATTRIBUTION_LIST_KEY, 0, -1);
+      const listed = (rows || []).map(r => { try { return JSON.parse(r); } catch { return null; } }).filter(Boolean);
+      const seen = new Set(); const merged = [];
+      for (const e of [...legacy, ...listed]) {
+        const k = `${e.psid}|${e.ad_id}|${e.ts}|${e.phone || ''}`;
+        if (!seen.has(k)) { seen.add(k); merged.push(e); }
+      }
+      return merged.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    } catch (e) { console.error('attribution list load failed', e.message); return legacy; }
   }
   return loadJson(ATTRIBUTION_FILE, []);
 }
-async function saveAttributionEvents(evts) {
-  const trimmed = evts.slice(-5000);
+// Atomic append: concurrent webhook POSTs must never load-modify-save the
+// whole array (that lost referral events when deliveries overlapped).
+async function appendAttributionEvent(rec) {
   if (useRedis) {
-    try { await redisCommand('SET', ATTRIBUTION_KEY, JSON.stringify(trimmed)); return; }
-    catch (e) { console.error('attribution save failed', e.message); }
+    await redisCommand('RPUSH', ATTRIBUTION_LIST_KEY, JSON.stringify(rec));
+    await redisCommand('LTRIM', ATTRIBUTION_LIST_KEY, -5000, -1);
+    return;
   }
-  saveJson(ATTRIBUTION_FILE, trimmed);
+  const evts = loadJson(ATTRIBUTION_FILE, []);
+  evts.push(rec);
+  saveJson(ATTRIBUTION_FILE, evts.slice(-5000));
 }
 function extractEgPhone(text) {
   const m = String(text || '').replace(/[\s\-()]/g, '').match(/(?:\+?20|0020)?(1[0125]\d{8})\b/);
@@ -464,18 +480,22 @@ async function resolveAdTitle(adId) {
 async function recordAttributionEvent(entry, event, platform) {
   const senderId = event.sender && event.sender.id;
   if (!senderId) return;
-  const ref = event.referral || (event.message && event.message.referral) || null;
+  const ref = event.referral || (event.message && event.message.referral) ||
+    (event.postback && event.postback.referral) || (event.optin && event.optin.referral) || null;
   const adId = ref && (ref.ad_id || ref.ads_context_data && ref.ads_context_data.ad_id);
   const text = event.message && !event.message.is_echo ? (event.message.text || '') : '';
   const phone = extractEgPhone(text);
+  // Log event shape (never text) so missing-referral cases are diagnosable.
+  console.log('24seven webhook event', platform,
+    Object.keys(event).filter(k => !['sender', 'recipient', 'timestamp'].includes(k)).join(','),
+    'ad_id', adId ? String(adId) : '-');
   if (!adId && !phone) return;
-  const evts = await loadAttributionEvents();
   const rec = { psid: String(senderId), platform, ts: event.timestamp || Date.now(),
     ad_id: adId ? String(adId) : '', phone, source: ref ? (ref.source || '') : '' };
-  if (rec.ad_id && evts.some(e => e.psid === rec.psid && e.ad_id === rec.ad_id && Math.abs(e.ts - rec.ts) < 60000)) return;
-  if (rec.ad_id) rec.ad_title = await resolveAdTitle(rec.ad_id);
-  evts.push(rec);
-  await saveAttributionEvents(evts);
+  // Append first, title later: a slow Graph title lookup must not delay
+  // or lose the event. Sync script resolves titles by ad_id anyway.
+  rec.ad_title = '';
+  await appendAttributionEvent(rec);
   console.log('Attribution recorded', platform, rec.ad_id || 'phone-link');
 }
 app.get('/api/attribution', requireApiKey, async (req, res) => {
@@ -487,7 +507,9 @@ app.get('/api/attribution', requireApiKey, async (req, res) => {
     if (e.phone) r.phone = e.phone;
     if (e.ad_id && e.ts >= r.ts) { r.ad_id = e.ad_id; r.ad_title = e.ad_title || ''; r.ts = e.ts; }
   }
-  // Ahmad 2026-12-28: return EVERY referral event (ad_id + PSID), not only phone-linked.
+  // Ahmad 2026-12-28: return EVERY referral event (ad_id + PSID) and every
+  // per-sender record, not only phone-linked ones, so each Messenger/IG
+  // customer/driver can be matched to the exact ad they came from.
   res.json({ records: Object.values(byPsid), events: evts.length, all_events: evts });
 });
 
@@ -539,7 +561,9 @@ app.post(
 
     for (const entry of body.entry || []) {
       if (body.object === 'instagram' || entry.id === SEVENSEVEN_PAGE_ID) {
-        for (const event of entry.messaging || []) {
+        // Meta Business Agent is primary receiver on this Page, so events
+        // can arrive on the standby channel instead of messaging.
+        for (const event of [...(entry.messaging || []), ...(entry.standby || [])]) {
           try { await recordAttributionEvent(entry, event, body.object === 'instagram' ? 'instagram' : 'messenger'); }
           catch (e) { console.error('attribution error', e.message); }
         }
