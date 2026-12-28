@@ -110,6 +110,15 @@ const HUMAN_REPLIES_FILE = path.join(DATA_DIR, 'human-replies.json');
 const THREADS_DIR = path.join(DATA_DIR, 'threads');
 const OUTBOX_FILE = path.join(DATA_DIR, 'outbox.json');
 const ATTRIBUTION_FILE = path.join(DATA_DIR, 'attribution-events.json');
+// Shadow Mode (Ahmad 2026-12-28): raw capture of EVERY 24Seven Page /
+// Instagram / WhatsApp webhook event, record-only, so ad-source capture
+// can be audited against what Meta actually delivered (messaging vs
+// standby vs other entry arrays) without changing any reply behaviour.
+const SHADOW_KEY = '24seven:shadow-raw-events';
+const SHADOW_DEDUPE_KEY = '24seven:shadow-raw-dedupe';
+const SHADOW_MAX = 50000;
+const SHADOW_FILE = path.join(DATA_DIR, 'shadow-raw-events.json');
+const SHADOW_DEDUPE_FILE = path.join(DATA_DIR, 'shadow-raw-dedupe.json');
 
 // ---------------------------------------------------------------------------
 // Inbox storage — Redis (persistent) when configured, local file otherwise.
@@ -514,6 +523,157 @@ app.get('/api/attribution', requireApiKey, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Shadow Mode raw capture (Ahmad 2026-12-28) — record only, never reply,
+// never queue. Every 24Seven Page / Instagram raw event (messaging,
+// standby, and any other entry array) and every WhatsApp messages-change
+// item is appended verbatim to SHADOW_KEY, deduplicated by sha256 so the
+// same event delivered on both messaging and standby (or retried by Meta)
+// is stored once. File fallback mirrors the Redis pattern when Upstash
+// is not configured. A shadow failure must never break the webhook, the
+// existing attribution recording, or the Elnour queue — callers wrap it.
+// ---------------------------------------------------------------------------
+function shadowReferralAdId(event) {
+  const ref = (event && (event.referral || (event.message && event.message.referral) ||
+    (event.postback && event.postback.referral) || (event.optin && event.optin.referral))) || null;
+  if (!ref) return '';
+  return String(ref.ad_id || (ref.ads_context_data && ref.ads_context_data.ad_id) || '');
+}
+function shadowDedupeHash(object, entryId, event) {
+  const parts = [
+    object || '',
+    entryId || '',
+    (event && event.sender && event.sender.id) || '',
+    (event && event.timestamp) || '',
+    (event && event.message && event.message.mid) || '',
+    shadowReferralAdId(event),
+    (event && event.postback && event.postback.payload) || '',
+  ];
+  return crypto.createHash('sha256').update(parts.join('|')).digest('hex');
+}
+// Returns true when the record was newly appended, false when deduped.
+async function appendShadowEvent(rec, dedupeHash) {
+  if (useRedis) {
+    const added = await redisCommand('SADD', SHADOW_DEDUPE_KEY, dedupeHash);
+    if (!added) return false;
+    await redisCommand('RPUSH', SHADOW_KEY, JSON.stringify(rec));
+    await redisCommand('LTRIM', SHADOW_KEY, -SHADOW_MAX, -1);
+    return true;
+  }
+  const seen = loadJson(SHADOW_DEDUPE_FILE, []);
+  if (seen.includes(dedupeHash)) return false;
+  seen.push(dedupeHash);
+  saveJson(SHADOW_DEDUPE_FILE, seen.slice(-100000));
+  const events = loadJson(SHADOW_FILE, []);
+  events.push(rec);
+  saveJson(SHADOW_FILE, events.slice(-SHADOW_MAX));
+  return true;
+}
+async function recordShadowEvent(object, entryId, channel, event) {
+  const rec = {
+    received_at: Date.now(),
+    object,
+    entry_id: entryId ? String(entryId) : '',
+    channel,
+    event,
+  };
+  return appendShadowEvent(rec, shadowDedupeHash(object, entryId, event));
+}
+async function loadShadowEvents() {
+  if (useRedis) {
+    const rows = await redisCommand('LRANGE', SHADOW_KEY, 0, -1);
+    return (rows || []).map(r => { try { return JSON.parse(r); } catch { return null; } }).filter(Boolean);
+  }
+  return loadJson(SHADOW_FILE, []);
+}
+async function shadowDedupeSize() {
+  if (useRedis) return Number(await redisCommand('SCARD', SHADOW_DEDUPE_KEY)) || 0;
+  return loadJson(SHADOW_DEDUPE_FILE, []).length;
+}
+// WhatsApp (object=whatsapp_business_account): record-only. Each message
+// and status inside a field=messages change is shadow-captured (deduped
+// by its message/status id); a CTWA referral additionally lands in the
+// existing attribution list so the matcher can use source_id/ctwa_clid.
+// Never replies, never queues.
+async function recordWhatsAppShadow(entry) {
+  for (const change of entry.changes || []) {
+    if (!change || change.field !== 'messages') continue;
+    const value = change.value || {};
+    const items = [
+      ...(value.messages || []).map(message => ({ kind: 'message', item: message })),
+      ...(value.statuses || []).map(status => ({ kind: 'status', item: status })),
+    ];
+    if (items.length === 0) {
+      const rec = { received_at: Date.now(), object: 'whatsapp_business_account',
+        entry_id: entry.id ? String(entry.id) : '', channel: 'whatsapp', event: change };
+      const hash = crypto.createHash('sha256')
+        .update(`whatsapp_business_account|${entry.id || ''}|${JSON.stringify(change)}`).digest('hex');
+      try { await appendShadowEvent(rec, hash); }
+      catch (e) { console.error('shadow whatsapp error', e.message); }
+      continue;
+    }
+    for (const { kind, item } of items) {
+      const event = { field: 'messages', metadata: value.metadata || null,
+        contacts: value.contacts || [], [kind]: item };
+      const rec = { received_at: Date.now(), object: 'whatsapp_business_account',
+        entry_id: entry.id ? String(entry.id) : '', channel: 'whatsapp', event };
+      // Kind is part of the key: a status can carry the same id as its
+      // message, and both must be captured; only true retries dedupe.
+      const hash = crypto.createHash('sha256')
+        .update(`whatsapp_business_account|${entry.id || ''}|${kind}|${item.id || ''}`).digest('hex');
+      let isNew = false;
+      try { isNew = await appendShadowEvent(rec, hash); }
+      catch (e) { console.error('shadow whatsapp error', e.message); }
+      // CTWA referral -> existing attribution list, once per message.
+      const ref = kind === 'message' ? item.referral : null;
+      if (isNew && ref && (ref.source_id || ref.ctwa_clid)) {
+        const waId = String(item.from ||
+          (value.contacts && value.contacts[0] && value.contacts[0].wa_id) || '');
+        const tsSec = parseInt(item.timestamp, 10);
+        try {
+          await appendAttributionEvent({
+            psid: waId,
+            platform: 'whatsapp_official',
+            ts: Number.isFinite(tsSec) ? tsSec * 1000 : Date.now(),
+            ad_id: ref.source_id ? String(ref.source_id) : '',
+            phone: waId,
+            source: 'ctwa',
+            ctwa_clid: ref.ctwa_clid ? String(ref.ctwa_clid) : '',
+          });
+          console.log('Attribution recorded whatsapp_official ctwa');
+        } catch (e) { console.error('attribution whatsapp error', e.message); }
+      }
+    }
+  }
+}
+app.get('/api/shadow-events', requireApiKey, async (req, res) => {
+  const since = parseInt(req.query.since, 10);
+  let events = await loadShadowEvents();
+  if (Number.isFinite(since)) events = events.filter(e => (e.received_at || 0) >= since);
+  res.json({ count: events.length, events });
+});
+app.get('/api/shadow-health', requireApiKey, async (req, res) => {
+  const events = await loadShadowEvents();
+  const byObject = {};
+  const byChannel = {};
+  let lastReceivedAt = 0;
+  for (const e of events) {
+    byObject[e.object || ''] = (byObject[e.object || ''] || 0) + 1;
+    byChannel[e.channel || ''] = (byChannel[e.channel || ''] || 0) + 1;
+    if ((e.received_at || 0) > lastReceivedAt) lastReceivedAt = e.received_at;
+  }
+  res.json({
+    ok: true,
+    count: events.length,
+    total: events.length,
+    by_object: byObject,
+    by_channel: byChannel,
+    last_received_at: lastReceivedAt || null,
+    dedupe_size: await shadowDedupeSize(),
+    storage: useRedis ? 'redis' : 'file',
+  });
+});
+
+// ---------------------------------------------------------------------------
 // GET /webhook — Meta verification handshake
 // ---------------------------------------------------------------------------
 app.get('/webhook', (req, res) => {
@@ -552,7 +712,18 @@ app.post(
 
     const body = req.body;
 
-    // Only handle Page events; anything else is acknowledged and ignored.
+    // WhatsApp: Shadow Mode record-only (raw capture + CTWA referral into
+    // the attribution list). Never queued, never replied to here.
+    if (body.object === 'whatsapp_business_account') {
+      for (const entry of body.entry || []) {
+        try { await recordWhatsAppShadow(entry); }
+        catch (e) { console.error('shadow whatsapp error', e.message); }
+      }
+      return res.sendStatus(200);
+    }
+
+    // Only handle Page/Instagram events; anything else is acknowledged
+    // and ignored.
     if (body.object !== 'page' && body.object !== 'instagram') {
       return res.sendStatus(200);
     }
@@ -561,6 +732,23 @@ app.post(
 
     for (const entry of body.entry || []) {
       if (body.object === 'instagram' || entry.id === SEVENSEVEN_PAGE_ID) {
+        // Shadow Mode: capture EVERY raw event from every entry array
+        // (messaging, standby, changes, ...) verbatim, deduped, before
+        // the existing attribution recording below. Record only — a
+        // shadow failure never blocks attribution or the webhook ack.
+        let shadowedAny = false;
+        for (const [channel, arr] of Object.entries(entry)) {
+          if (!Array.isArray(arr)) continue;
+          for (const event of arr) {
+            shadowedAny = true;
+            try { await recordShadowEvent(body.object, entry.id, channel, event); }
+            catch (e) { console.error('shadow capture error', e.message); }
+          }
+        }
+        if (!shadowedAny) {
+          try { await recordShadowEvent(body.object, entry.id, 'entry', entry); }
+          catch (e) { console.error('shadow capture error', e.message); }
+        }
         // Meta Business Agent is primary receiver on this Page, so events
         // can arrive on the standby channel instead of messaging.
         for (const event of [...(entry.messaging || []), ...(entry.standby || [])]) {
