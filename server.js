@@ -454,7 +454,7 @@ async function loadAttributionEvents() {
       const listed = (rows || []).map(r => { try { return JSON.parse(r); } catch { return null; } }).filter(Boolean);
       const seen = new Set(); const merged = [];
       for (const e of [...legacy, ...listed]) {
-        const k = `${e.psid}|${e.ad_id}|${e.ts}|${e.phone || ''}`;
+        const k = `${e.psid}|${e.ad_id}|${e.ts}|${e.phone || ''}|${(e.phones||[]).join(',')}|${e.booking_code || ''}|${e.mid || ''}`;
         if (!seen.has(k)) { seen.add(k); merged.push(e); }
       }
       return merged.sort((a, b) => (a.ts || 0) - (b.ts || 0));
@@ -474,9 +474,17 @@ async function appendAttributionEvent(rec) {
   evts.push(rec);
   saveJson(ATTRIBUTION_FILE, evts.slice(-5000));
 }
-function extractEgPhone(text) {
-  const m = String(text || '').replace(/[\s\-()]/g, '').match(/(?:\+?20|0020)?(1[0125]\d{8})\b/);
-  return m ? '0' + m[1] : '';
+function extractEgPhones(text) {
+  const clean = String(text || '').replace(/[\s\-()]/g, '');
+  const out = new Set();
+  for (const m of clean.matchAll(/(?:\+?20|0020)?(1[0125]\d{8})\b/g)) out.add('0' + m[1]);
+  return [...out];
+}
+function extractEgPhone(text) { return extractEgPhones(text)[0] || ''; }
+function extractBookingCodes(text) {
+  const out = new Set();
+  for (const m of String(text || '').matchAll(/(?:كود\s*الحجز|booking\s*code)\s*[:：]?\s*(\d{4,6})/gi)) out.add(m[1]);
+  return [...out];
 }
 async function resolveAdTitle(adId) {
   if (!SYSTEM_USER_TOKEN || !adId) return '';
@@ -493,14 +501,20 @@ async function recordAttributionEvent(entry, event, platform) {
     (event.postback && event.postback.referral) || (event.optin && event.optin.referral) || null;
   const adId = ref && (ref.ad_id || ref.ads_context_data && ref.ads_context_data.ad_id);
   const text = event.message && !event.message.is_echo ? (event.message.text || '') : '';
-  const phone = extractEgPhone(text);
+  const phones = extractEgPhones(text);
+  const phone = phones[0] || '';
+  const bookingCodes = extractBookingCodes(text);
   // Log event shape (never text) so missing-referral cases are diagnosable.
   console.log('24seven webhook event', platform,
     Object.keys(event).filter(k => !['sender', 'recipient', 'timestamp'].includes(k)).join(','),
     'ad_id', adId ? String(adId) : '-');
-  if (!adId && !phone) return;
+  if (!adId && !phone && !bookingCodes.length) return;
   const rec = { psid: String(senderId), platform, ts: event.timestamp || Date.now(),
-    ad_id: adId ? String(adId) : '', phone, source: ref ? (ref.source || '') : '' };
+    ad_id: adId ? String(adId) : '', phone, phones,
+    booking_code: bookingCodes[0] || '', booking_codes: bookingCodes,
+    mid: (event.message && event.message.mid) || '',
+    entry_id: (entry && entry.id) || '',
+    source: ref ? (ref.source || '') : '' };
   // Append first, title later: a slow Graph title lookup must not delay
   // or lose the event. Sync script resolves titles by ad_id anyway.
   rec.ad_title = '';
